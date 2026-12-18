@@ -19,6 +19,11 @@ REQUIREMENTS: dict = {
         'dataclasses;python_version<"3.7"',
         'JPype1>=1.2.1,<2.0.dev0',
     ],
+    # Docstrings converted from the Javadoc HTML pages (javadocFormat='markdown')
+    'markdown': [
+        'beautifulsoup4',
+        'lxml',
+    ],
     'test': [
         'pytest',
         'mypy>=0.931,<0.971',

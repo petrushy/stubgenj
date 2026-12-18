@@ -32,8 +32,19 @@ if __name__ == '__main__':
                         help='do not create a partial jpype-stubs package for jp.JPackage("<tld>") type interfaces')
     parser.add_argument('--no-javadoc', dest='with_javadoc', action='store_false', default=True,
                         help='do not generate docstrings from JavaDoc where available')
+    parser.add_argument('--javadoc-format', dest='javadoc_format', choices=['rst', 'markdown'], default='rst',
+                        help='"rst": docstrings from the JavadocExtractor of JPype (default). "markdown": docstrings '
+                             'converted from the Javadoc HTML pages, with one docstring per overload '
+                             '(requires the "markdown" extra)')
+    parser.add_argument('--javadoc-url', dest='javadoc_urls', action='append', default=[], metavar='PREFIX=URL',
+                        help='URL where the Javadoc of a package prefix is published, used for the links of markdown '
+                             'docstrings (e.g. org.orekit=https://www.orekit.org/site-orekit-14.0/apidocs/). '
+                             'Can be repeated')
 
     args = parser.parse_args()
+    for javadocUrl in args.javadoc_urls:
+        if '=' not in javadocUrl:
+            parser.error(f'--javadoc-url expects PREFIX=URL, got {javadocUrl}')
     classpath = [c for c_in in args.classpath.split(':') for c in glob(c_in)]
     log.info('Starting JPype JVM with classpath ' + str(classpath))
     jpype.startJVM(jvmpath=args.jvmpath, classpath=classpath, convertStrings=args.convert_strings)  # noqa: exists
@@ -43,7 +54,9 @@ if __name__ == '__main__':
         useStubsSuffix=args.with_stubs_suffix,
         outputDir=args.output_dir,
         jpypeJPackageStubs=args.with_jpackage_stubs,
-        includeJavadoc=args.with_javadoc
+        includeJavadoc=args.with_javadoc,
+        javadocFormat=args.javadoc_format,
+        javadocUrls=dict(javadocUrl.split('=', 1) for javadocUrl in args.javadoc_urls),
     )
     log.info('Generation done.')
     jpype.java.lang.Runtime.getRuntime().halt(0)

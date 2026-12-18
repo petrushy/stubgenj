@@ -32,7 +32,7 @@ import functools
 import pathlib
 import re
 import textwrap
-from typing import Dict, List, Optional, Any, Set, Tuple, Type, Union, Generator
+from typing import Callable, Dict, List, Optional, Any, Set, Tuple, Type, Union, Generator
 
 import jpype
 from jpype._pykeywords import pysafe  # noqa : jpype does not expose a public API for the Java name mangling it applies
@@ -109,14 +109,33 @@ def generateJavaStubs(parentPackages: List[jpype.JPackage],
                       outputDir: Union[str, pathlib.Path] = '.',
                       jpypeJPackageStubs: bool = True,
                       includeJavadoc: bool = True,
+                      javadocFormat: str = 'rst',
+                      javadocUrls: Optional[Dict[str, str]] = None,
                       ) -> None:
     """
     Main entry point. Recursively generate stubs for the provided packages and all sub-packages.
     This method assumes that a JPype JVM was started with a proper classpath and the JPype import system is enabled.
 
+    Docstrings are generated from the Javadoc found on the classpath. With ``javadocFormat='rst'`` (default) they come
+    from the JavadocExtractor of JPype. With ``javadocFormat='markdown'`` they are converted from the Javadoc HTML pages
+    by stubgenj (requires the ``markdown`` extra): every overload gets its own docstring and parameter names, and links
+    are kept for the packages whose Javadoc URL is given in ``javadocUrls``, a mapping from package prefix to URL,
+    e.g. ``{'org.orekit': 'https://www.orekit.org/site-orekit-14.0/apidocs/'}``.
+
     Errors in stub generation are treated in a lenient way; failing to generate stubs for one or more java classes
     will not stop stub generation for other classes.
     """
+    if javadocFormat not in ('rst', 'markdown'):
+        raise ValueError(f"javadocFormat must be 'rst' or 'markdown', not {javadocFormat!r}")
+    markdownJavadoc = None
+    if includeJavadoc and javadocFormat == 'markdown':
+        try:
+            from ._javadoc_md import MarkdownJavadoc
+        except ImportError as e:
+            raise ImportError("javadocFormat='markdown' requires beautifulsoup4 and lxml: "
+                              "install stubgenj[markdown]") from e
+        markdownJavadoc = MarkdownJavadoc(javadocUrls)
+
     packages: Dict[str, jpype.JPackage] = {}
     for pkg in parentPackages:
         packages.update({pkg.__name__: pkg for pkg in packageAndSubPackages(pkg)})
@@ -158,7 +177,8 @@ def generateJavaStubs(parentPackages: List[jpype.JPackage],
 
         pkg = packages.get(pkgName)
         if pkg is not None:
-            generateStubsForJavaPackage(pkg, stubfilePath, sorted(subpackages[pkgName]), includeJavadoc)
+            generateStubsForJavaPackage(pkg, stubfilePath, sorted(subpackages[pkgName]), includeJavadoc,
+                                        markdownJavadoc=markdownJavadoc)
         else:
             importOutput = []
             classOutput = []
@@ -267,10 +287,11 @@ def provideCustomizerStubs(customizersUsed: Set[Type], importOutput: List[str], 
 
 
 def generateStubsForJavaPackage(package: jpype.JPackage, outputFile: str, subpackages: List[str],
-                                includeJavadoc=False) -> None:
+                                includeJavadoc=False, markdownJavadoc: Any = None) -> None:
     """ Generate stubs for a single Java package, represented as a python package with a single __init__ module. """
     pkgName = package.__name__
     javaClasses = sorted(packageClasses(package), key=lambda pkg: pkg.__name__)
+    anyClassOfPackage = javaClasses[0] if javaClasses else None  # the list is emptied as stubs are generated
     log.info(f'Generating stubs for {pkgName} ({len(javaClasses)} classes, {len(subpackages)} subpackages)')
 
     importOutput = []  # type: List[str]
@@ -287,7 +308,8 @@ def generateStubsForJavaPackage(package: jpype.JPackage, outputFile: str, subpac
         for cls in sorted(javaClassesToGenerate, key=lambda c: c.__name__):
             try:
                 generateJavaClassStub(package, cls, includeJavadoc, classesDone, classesUsed, customizersUsed,
-                                      output=classOutput, importsOutput=importOutput)
+                                      output=classOutput, importsOutput=importOutput,
+                                      markdownJavadoc=markdownJavadoc)
             except jpype.JException as e:  # exception during class loading e.g. missing dependencies (spark...)
                 log.warning(f'Skipping {cls} due to {e}')
                 classesFailed.add(simpleClassNameOf(cls))
@@ -341,6 +363,12 @@ def generateStubsForJavaPackage(package: jpype.JPackage, outputFile: str, subpac
         provideCustomizerStubs(customizersUsed, importOutput, outputFile)
 
     output = []
+
+    if markdownJavadoc is not None and anyClassOfPackage is not None:
+        # the description of the package is the docstring of the module
+        from ._javadoc_md import docstringSafe
+        description = markdownJavadoc.packageDescription(pkgName, anyClassOfPackage.class_)
+        output.extend(toDocstringLines(docstringSafe(description), indent=False))
 
     for line in sorted(set(importOutput)):
         output.append(line)
@@ -1104,12 +1132,19 @@ def generateJavaMethodStub(parentName: str,
                            classesUsed: Set[str],
                            classTypeVars: List[TypeVarStr],
                            output: List[str],
-                           importsOutput: List[str]) -> None:
-    """ Generate stubs for a single Java method (including the constructor which becomes __init__). """
+                           importsOutput: List[str],
+                           markdownDocs: Optional[Callable[[Any], Any]] = None) -> None:
+    """
+    Generate stubs for a single Java method (including the constructor which becomes __init__).
+
+    If given, ``markdownDocs`` returns the documentation of one overload (a ``MemberDoc`` of ``_javadoc_md``, or None)
+    and replaces the ``javadoc`` text, which holds the documentation of all the overloads together.
+    """
     isConstructor = name == '__init__'
     isOverloaded = len(jOverloads) > 1
     signatures = []  # type: List[JavaFunctionSig]
-    for i, jOverload in enumerate(sorted(list(jOverloads), key=str)):
+    sortedOverloads = sorted(list(jOverloads), key=str)
+    for i, jOverload in enumerate(sortedOverloads):
         jReturnType = None if isConstructor else jOverload.getGenericReturnType()
         jArgs = jOverload.getParameters()
         static = False if isConstructor else isStatic(jOverload)
@@ -1133,7 +1168,12 @@ def generateJavaMethodStub(parentName: str,
         for typeVar in signature.typeVars:
             output.append(toTypeVarDeclaration(typeVar, parentName, classesDone, classesUsed, importsOutput))
 
-    if javadoc.get(name):
+    if markdownDocs is not None:
+        # One documentation block per overload, found by its exact Java signature: nothing to split
+        memberDocs = [markdownDocs(jOverload) for jOverload in sortedOverloads]
+        overloadsJavadoc = [doc.doc if doc is not None else '' for doc in memberDocs]
+        overloadsDeclParamNames = [doc.paramNames if doc is not None else [] for doc in memberDocs]
+    elif javadoc.get(name):
         if len(signatures) == 1:
             # Skip splitting for single-overload methods: the regex may fail to match for
             # abstract/synchronized/complex-generic signatures, silently dropping the javadoc.
@@ -1144,17 +1184,19 @@ def generateJavaMethodStub(parentName: str,
     else:
         overloadsJavadoc = ['' for _ in signatures]
 
-    overloadsParamNames = [extractParamNamesFromJavadoc(doc) for doc in overloadsJavadoc]
+    overloadsParamNames = [[] if markdownDocs is not None else extractParamNamesFromJavadoc(doc)
+                           for doc in overloadsJavadoc]
 
     # Extract names from Java declaration lines in the raw (pre-RST-sanitization) javadoc.
     # This succeeds even when splitMethodOverloadJavadoc fails to assign docs to an overload,
     # which is common for constructors/methods with many primitive parameters whose declaration
     # line is too long for the overload-split regex to match reliably.
-    raw_javadoc_str = javadoc.get(name, '')
-    overloadsDeclParamNames = (
-        extractDeclarationParamNames(signatures, raw_javadoc_str)
-        if raw_javadoc_str else [[] for _ in signatures]
-    )
+    if markdownDocs is None:
+        raw_javadoc_str = javadoc.get(name, '')
+        overloadsDeclParamNames = (
+            extractDeclarationParamNames(signatures, raw_javadoc_str)
+            if raw_javadoc_str else [[] for _ in signatures]
+        )
 
     for signature, overloadJavadoc, javadocParamNames, declParamNames in zip(
             signatures, overloadsJavadoc, overloadsParamNames, overloadsDeclParamNames):
@@ -1517,6 +1559,14 @@ def extractClassJavadoc(jClass: jpype.JClass) -> Javadoc:
         return Javadoc(description='')
 
 
+def _docstringSafeMember(member: Any) -> Any:
+    """ Copy of a ``MemberDoc`` of ``_javadoc_md`` whose text can be written in a docstring. """
+    if member is None:
+        return None
+    from ._javadoc_md import MemberDoc, docstringSafe
+    return MemberDoc(docstringSafe(member.doc), member.paramNames)
+
+
 def toDocstringLines(doc: str, indent: bool = True) -> List[str]:
     if not doc:
         return []
@@ -1534,15 +1584,32 @@ def generateJavaClassStub(package: jpype.JPackage,
                           output: List[str],
                           importsOutput: List[str],
                           typeVarOutput: List[str] = None,
-                          parentClassTypeVars: List[TypeVarStr] = None) -> None:
+                          parentClassTypeVars: List[TypeVarStr] = None,
+                          markdownJavadoc: Any = None) -> None:
     """ Generate stubs for a single Java class and all of it's nested classes."""
     packageName = package.__name__
     items = sorted(vars(jClass).items(), key=lambda x: x[0])
 
-    if includeJavadoc:
-        javadoc = extractClassJavadoc(jClass)
+    # Markdown docstrings come from the Javadoc HTML page of the class; without such a page, the JavadocExtractor
+    # of JPype is used as for the 'rst' format
+    markdownPage = markdownJavadoc.page(jClass.class_) if includeJavadoc and markdownJavadoc is not None else None
+    if markdownPage is not None:
+        from ._javadoc_md import docstringSafe
+
+        def ctorDocs(jOverload):
+            return _docstringSafeMember(markdownJavadoc.member(jClass.class_, jOverload, True))
+
+        def methodDocs(jOverload):
+            return _docstringSafeMember(markdownJavadoc.member(jClass.class_, jOverload, False))
+
+        javadoc = Javadoc(description=docstringSafe(markdownPage.description),
+                          fields={name: docstringSafe(doc) for name, doc in markdownPage.fields.items() if doc})
     else:
-        javadoc = Javadoc(description='')
+        ctorDocs = methodDocs = None
+        if includeJavadoc:
+            javadoc = extractClassJavadoc(jClass)
+        else:
+            javadoc = Javadoc(description='')
 
     writeTypeVarsToOutput = False
     if typeVarOutput is None:
@@ -1560,7 +1627,8 @@ def generateJavaClassStub(package: jpype.JPackage,
     constructors = jClass.class_.getConstructors()
     generateJavaMethodStub(packageName, '__init__', constructors, {'__init__': javadoc.ctors},
                            classesDone=classesDone, classesUsed=classesUsed,
-                           classTypeVars=usableTypeVars, output=constructorsOutput, importsOutput=importsOutput)
+                           classTypeVars=usableTypeVars, output=constructorsOutput, importsOutput=importsOutput,
+                           markdownDocs=ctorDocs)
 
     methodsOutput = []  # type: List[str]
     jOverloads = jClass.class_.getMethods()
@@ -1569,7 +1637,7 @@ def generateJavaClassStub(package: jpype.JPackage,
             matchingOverloads = [o for o in jOverloads if pysafe(str(o.getName())) == attr and not o.isSynthetic()]
             generateJavaMethodStub(packageName, attr, matchingOverloads, javadoc.methods, classesDone=classesDone,
                                    classesUsed=classesUsed, classTypeVars=usableTypeVars, output=methodsOutput,
-                                   importsOutput=importsOutput)
+                                   importsOutput=importsOutput, markdownDocs=methodDocs)
 
     fieldsOutput = []  # type: List[str]
     jFields = jClass.class_.getDeclaredFields()
@@ -1584,7 +1652,7 @@ def generateJavaClassStub(package: jpype.JPackage,
             nestedDone = set(classesDone)
             generateJavaClassStub(package, value, includeJavadoc, nestedDone, classesUsed, customizersUsed,
                                   output=nestedClassesOutput, typeVarOutput=typeVarOutput, importsOutput=importsOutput,
-                                  parentClassTypeVars=usableTypeVars)
+                                  parentClassTypeVars=usableTypeVars, markdownJavadoc=markdownJavadoc)
             classesDoneNested |= nestedDone
 
     while True:
@@ -1602,7 +1670,8 @@ def generateJavaClassStub(package: jpype.JPackage,
                 nestedDone = set(classesDone)
                 generateJavaClassStub(package, cls, includeJavadoc, nestedDone, classesUsed, customizersUsed,
                                       output=nestedClassesOutput, typeVarOutput=typeVarOutput,
-                                      importsOutput=importsOutput, parentClassTypeVars=usableTypeVars)
+                                      importsOutput=importsOutput, parentClassTypeVars=usableTypeVars,
+                                      markdownJavadoc=markdownJavadoc)
                 classesDoneNested |= nestedDone
             else:
                 log.warning(f'reference to missing inner class {nestedClass} - generating empty stub')
